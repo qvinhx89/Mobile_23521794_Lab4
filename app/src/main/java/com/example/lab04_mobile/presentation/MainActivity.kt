@@ -21,6 +21,7 @@ import com.example.lab04_mobile.R
 import com.example.lab04_mobile.data.ExerciseSessionSummary
 import com.example.lab04_mobile.data.HealthMeasureDatabaseHelper
 import com.example.lab04_mobile.data.HealthMeasureRepository
+import com.example.lab04_mobile.data.SessionPreferences
 import com.google.common.util.concurrent.FutureCallback
 import com.google.common.util.concurrent.Futures
 import kotlinx.coroutines.CoroutineScope
@@ -30,26 +31,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-/**
- * MainActivity - Health Measure Application
- *
- * Wear OS app that tracks heart rate, calories, distance, and active duration
- * using Health Services ExerciseClient.
- */
 class MainActivity : ComponentActivity() {
 
-    // Health Services
-    private val healthServicesClient by lazy {
-        HealthServices.getClient(this)
-    }
-    private val exerciseClient by lazy {
-        healthServicesClient.exerciseClient
-    }
+    private val healthServicesClient by lazy { HealthServices.getClient(this) }
+    private val exerciseClient by lazy { healthServicesClient.exerciseClient }
 
-    // Persistence
     private val repository by lazy {
         HealthMeasureRepository(HealthMeasureDatabaseHelper(this))
     }
+    private val sessionPrefs by lazy { SessionPreferences(this) }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -58,7 +48,6 @@ class MainActivity : ComponentActivity() {
     private var isExerciseActive = false
     private var isPaused = false
     private var isSupported = false
-    private var startRequested = false
     private var sessionStartEpochMs = 0L
 
     private var selectedExerciseType = ExerciseType.RUNNING
@@ -69,25 +58,23 @@ class MainActivity : ComponentActivity() {
     private var totalCalories = 0.0
     private var totalDistanceMeters = 0.0
     private var lastActiveDurationMs = 0L
-    private var lapCount = 1
+    private var lapCount = 0
 
     private var exerciseDataTypes: Set<DataType> = setOf(
         DataType.HEART_RATE_BPM,
         DataType.TOTAL_CALORIES,
         DataType.DISTANCE,
-        DataType.ACTIVE_EXERCISE_DURATION
+        DataType.ACTIVE_EXERCISE_DURATION,
     )
 
     private val requestPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         val allGranted = requiredPermissions().all { result[it] == true }
-        if (!allGranted) {
-            uiState = uiState.copy(statusMessage = getString(R.string.status_permission_denied))
-        } else {
-            uiState = uiState.copy(statusMessage = null)
-            maybeStartExercise()
-        }
+        uiState = uiState.copy(
+            statusMessage = if (allGranted) null
+            else getString(R.string.status_permission_denied)
+        )
     }
 
     private val exerciseUpdateListener = object : ExerciseUpdateListener {
@@ -116,115 +103,108 @@ class MainActivity : ComponentActivity() {
         setContent {
             HealthMeasureScreen(
                 uiState = uiState,
+                onStart = { handleStart() },
                 onEnd = { endExercise() },
-                onPauseResume = { togglePauseResume() }
+                onPauseResume = { togglePauseResume() },
             )
         }
 
+        loadBestRecords()
         checkExerciseSupport()
     }
 
+    // --- Permission handling --------------------------------------------------
+
     private fun requestRequiredPermissions() {
-        val permissions = requiredPermissions()
-        val missingPermissions = permissions.filter {
+        val missing = requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missingPermissions.isNotEmpty()) {
-            requestPermissionsLauncher.launch(missingPermissions.toTypedArray())
-        }
+        if (missing.isNotEmpty()) requestPermissionsLauncher.launch(missing.toTypedArray())
     }
 
     private fun requiredPermissions(): List<String> {
-        val permissions = mutableListOf<String>()
-        permissions.add(Manifest.permission.ACTIVITY_RECOGNITION)
+        val list = mutableListOf(Manifest.permission.ACTIVITY_RECOGNITION)
         if (exerciseDataTypes.contains(DataType.HEART_RATE_BPM)) {
-            permissions.add(Manifest.permission.BODY_SENSORS)
+            list.add(Manifest.permission.BODY_SENSORS)
         }
         if (exerciseDataTypes.contains(DataType.DISTANCE)) {
-            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
-            permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            list.add(Manifest.permission.ACCESS_COARSE_LOCATION)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        return permissions
+        return list
     }
 
+    private fun hasAllPermissions(): Boolean =
+        requiredPermissions().all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+
+    // --- Exercise support check -----------------------------------------------
+
     private fun checkExerciseSupport() {
-        val capabilitiesFuture = exerciseClient.capabilities
         Futures.addCallback(
-            capabilitiesFuture,
+            exerciseClient.capabilities,
             object : FutureCallback<androidx.health.services.client.data.ExerciseCapabilities> {
                 override fun onSuccess(result: androidx.health.services.client.data.ExerciseCapabilities?) {
-                    val capabilities = result ?: return
-                    val supportedTypes = capabilities.supportedExerciseTypes
-                    if (supportedTypes.isEmpty()) {
-                        uiState = uiState.copy(
-                            screen = ExerciseUiState.Screen.TRACKING,
-                            isSupported = false,
-                            statusMessage = getString(R.string.status_not_supported)
-                        )
-                        return
-                    }
+                    val caps = result ?: return
+                    val supported = caps.supportedExerciseTypes
+                    if (supported.isEmpty()) { setUnsupported(); return }
 
-                    val preferredType = listOf(ExerciseType.RUNNING, ExerciseType.WALKING)
-                        .firstOrNull { supportedTypes.contains(it) }
-                    selectedExerciseType = preferredType ?: supportedTypes.first()
+                    val preferred = listOf(ExerciseType.RUNNING, ExerciseType.WALKING)
+                        .firstOrNull { supported.contains(it) }
+                    selectedExerciseType = preferred ?: supported.first()
 
-                    val desiredDataTypes = setOf(
-                        DataType.HEART_RATE_BPM,
-                        DataType.TOTAL_CALORIES,
-                        DataType.DISTANCE,
-                        DataType.ACTIVE_EXERCISE_DURATION
+                    val typeCaps = caps.getExerciseTypeCapabilities(selectedExerciseType)
+                    val desired = setOf(
+                        DataType.HEART_RATE_BPM, DataType.TOTAL_CALORIES,
+                        DataType.DISTANCE, DataType.ACTIVE_EXERCISE_DURATION,
                     )
-                    val typeCaps = capabilities.getExerciseTypeCapabilities(selectedExerciseType)
-                    val supportedDataTypes = typeCaps.supportedDataTypes
-                    val requested = desiredDataTypes.intersect(supportedDataTypes)
-                    val resolvedDataTypes = when {
-                        requested.isNotEmpty() -> requested
-                        supportedDataTypes.isNotEmpty() -> supportedDataTypes
-                        else -> emptySet()
-                    }
-                    if (resolvedDataTypes.isEmpty()) {
-                        uiState = uiState.copy(
-                            screen = ExerciseUiState.Screen.TRACKING,
-                            isSupported = false,
-                            statusMessage = getString(R.string.status_not_supported)
-                        )
-                        return
-                    }
+                    val resolved = desired.intersect(typeCaps.supportedDataTypes)
+                        .ifEmpty { typeCaps.supportedDataTypes }
+                    if (resolved.isEmpty()) { setUnsupported(); return }
 
-                    exerciseDataTypes = resolvedDataTypes
+                    exerciseDataTypes = resolved
                     isSupported = true
-                    uiState = uiState.copy(isSupported = true, statusMessage = null)
+                    uiState = uiState.copy(
+                        isSupported = true,
+                        statusMessage = null,
+                        exerciseTypeName = exerciseTypeName(selectedExerciseType),
+                    )
                     requestRequiredPermissions()
-                    maybeStartExercise()
                 }
 
                 override fun onFailure(t: Throwable) {
-                    val message = if (t is java.util.concurrent.CancellationException) {
-                        getString(R.string.status_health_services_unavailable)
-                    } else {
-                        getString(R.string.status_not_supported)
-                    }
                     uiState = uiState.copy(
-                        screen = ExerciseUiState.Screen.TRACKING,
                         isSupported = false,
-                        statusMessage = message
+                        statusMessage = getString(R.string.status_health_services_unavailable),
                     )
                 }
             },
-            ContextCompat.getMainExecutor(this)
+            ContextCompat.getMainExecutor(this),
         )
     }
 
+    private fun setUnsupported() {
+        uiState = uiState.copy(
+            isSupported = false,
+            statusMessage = getString(R.string.status_not_supported),
+        )
+    }
 
-    private fun startExercise() {
+    // --- User-initiated flow --------------------------------------------------
+
+    private fun handleStart() {
         if (!hasAllPermissions()) {
             requestRequiredPermissions()
             return
         }
+        startExercise()
+    }
 
+    private fun startExercise() {
         val config = ExerciseConfig.builder()
             .setExerciseType(selectedExerciseType)
             .setDataTypes(exerciseDataTypes)
@@ -235,42 +215,32 @@ class MainActivity : ComponentActivity() {
         isExerciseActive = true
         isPaused = false
         sessionStartEpochMs = System.currentTimeMillis()
+        uiState = uiState.copy(screen = ExerciseUiState.Screen.TRACKING)
         updateUiState()
 
-        val setListenerFuture = exerciseClient.setUpdateListener(exerciseUpdateListener)
         Futures.addCallback(
-            setListenerFuture,
+            exerciseClient.setUpdateListener(exerciseUpdateListener),
             object : FutureCallback<Void> {
                 override fun onSuccess(result: Void?) {
-                    val startFuture = exerciseClient.startExercise(config)
                     Futures.addCallback(
-                        startFuture,
+                        exerciseClient.startExercise(config),
                         object : FutureCallback<Void> {
                             override fun onSuccess(result: Void?) {
                                 OngoingExerciseService.start(this@MainActivity, 0L, false)
                             }
-
-                            override fun onFailure(t: Throwable) {
-                                handleExerciseError(t)
-                            }
+                            override fun onFailure(t: Throwable) { handleExerciseError(t) }
                         },
-                        ContextCompat.getMainExecutor(this@MainActivity)
+                        ContextCompat.getMainExecutor(this@MainActivity),
                     )
                 }
-
-                override fun onFailure(t: Throwable) {
-                    handleExerciseError(t)
-                }
+                override fun onFailure(t: Throwable) { handleExerciseError(t) }
             },
-            ContextCompat.getMainExecutor(this)
+            ContextCompat.getMainExecutor(this),
         )
     }
 
     private fun togglePauseResume() {
-        if (!isExerciseActive) {
-            startExercise()
-            return
-        }
+        if (!isExerciseActive) return
 
         val future = if (isPaused) exerciseClient.resumeExercise() else exerciseClient.pauseExercise()
         Futures.addCallback(
@@ -281,12 +251,9 @@ class MainActivity : ComponentActivity() {
                     updateUiState()
                     OngoingExerciseService.update(this@MainActivity, lastActiveDurationMs, isPaused)
                 }
-
-                override fun onFailure(t: Throwable) {
-                    handleExerciseError(t)
-                }
+                override fun onFailure(t: Throwable) { handleExerciseError(t) }
             },
-            ContextCompat.getMainExecutor(this)
+            ContextCompat.getMainExecutor(this),
         )
     }
 
@@ -295,7 +262,6 @@ class MainActivity : ComponentActivity() {
 
         isExerciseActive = false
         isPaused = false
-        updateUiState()
 
         val endTime = System.currentTimeMillis()
         val avgHeartRate = if (heartRateCount > 0) heartRateSum / heartRateCount else 0.0
@@ -305,39 +271,45 @@ class MainActivity : ComponentActivity() {
             activeDurationMs = lastActiveDurationMs,
             averageHeartRateBpm = avgHeartRate,
             totalCalories = totalCalories,
-            totalDistanceMeters = totalDistanceMeters
+            totalDistanceMeters = totalDistanceMeters,
         )
 
         scope.launch {
             repository.saveSession(summary)
+            val distKm = (totalDistanceMeters / 1000.0).toFloat()
+            sessionPrefs.updateIfBetter(distKm, totalCalories.roundToInt(), lastActiveDurationMs)
+            loadBestRecords()
         }
 
         exerciseClient.endExercise()
         exerciseClient.clearUpdateListener(exerciseUpdateListener)
         OngoingExerciseService.stop(this)
+
+        uiState = uiState.copy(
+            screen = ExerciseUiState.Screen.READY,
+            isTracking = false,
+            isPaused = false,
+        )
     }
 
+    // --- Metric updates -------------------------------------------------------
+
     private fun updateHeartRate(metrics: Map<DataType, List<DataPoint>>) {
-        val dataPoints = metrics[DataType.HEART_RATE_BPM] ?: return
-        val latest = dataPoints.lastOrNull() ?: return
-        val bpm = latest.value.asDouble().roundToInt()
+        val bpm = metrics[DataType.HEART_RATE_BPM]
+            ?.lastOrNull()?.value?.asDouble()?.roundToInt() ?: return
         currentHeartRate = bpm
         heartRateSum += bpm
         heartRateCount += 1
     }
 
     private fun updateCalories(metrics: Map<DataType, List<DataPoint>>) {
-        val dataPoints = metrics[DataType.TOTAL_CALORIES] ?: return
-        if (dataPoints.isEmpty()) return
-        val delta = dataPoints.sumOf { it.value.asDouble() }
-        totalCalories += delta
+        val pts = metrics[DataType.TOTAL_CALORIES] ?: return
+        totalCalories += pts.sumOf { it.value.asDouble() }
     }
 
     private fun updateDistance(metrics: Map<DataType, List<DataPoint>>) {
-        val dataPoints = metrics[DataType.DISTANCE] ?: return
-        if (dataPoints.isEmpty()) return
-        val delta = dataPoints.sumOf { it.value.asDouble() }
-        totalDistanceMeters += delta
+        val pts = metrics[DataType.DISTANCE] ?: return
+        totalDistanceMeters += pts.sumOf { it.value.asDouble() }
     }
 
     private fun updateDuration(activeDurationMs: Long) {
@@ -345,7 +317,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateUiState() {
-        val distanceKm = totalDistanceMeters / 1000.0
         uiState = uiState.copy(
             isTracking = isExerciseActive,
             isPaused = isPaused,
@@ -353,8 +324,9 @@ class MainActivity : ComponentActivity() {
             durationMs = lastActiveDurationMs,
             heartRate = currentHeartRate,
             calories = totalCalories.roundToInt(),
-            distanceKm = distanceKm,
-            laps = lapCount
+            distanceKm = totalDistanceMeters / 1000.0,
+            laps = lapCount,
+            heartRateZone = classifyHeartRateZone(currentHeartRate),
         )
     }
 
@@ -365,31 +337,40 @@ class MainActivity : ComponentActivity() {
         totalCalories = 0.0
         totalDistanceMeters = 0.0
         lastActiveDurationMs = 0L
-        lapCount = 1
-        updateUiState()
+        lapCount = 0
     }
 
-    private fun hasAllPermissions(): Boolean {
-        val permissions = requiredPermissions()
-        return permissions.all {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
-    private fun maybeStartExercise() {
-        if (!isSupported || isExerciseActive || startRequested) return
-        if (!hasAllPermissions()) return
-        startRequested = true
-        startExercise()
+    private fun loadBestRecords() {
+        uiState = uiState.copy(
+            bestDistanceKm = sessionPrefs.getBestDistanceKm(),
+            bestCalories = sessionPrefs.getBestCalories(),
+            bestDurationMs = sessionPrefs.getBestDurationMs(),
+        )
     }
 
     private fun handleExerciseError(t: Throwable) {
-        val message = if (t is java.util.concurrent.CancellationException) {
+        val msg = if (t is java.util.concurrent.CancellationException) {
             getString(R.string.status_health_services_unavailable)
         } else {
             t.message
         }
-        uiState = uiState.copy(statusMessage = message)
+        uiState = uiState.copy(statusMessage = msg)
+    }
+
+    // --- Helpers --------------------------------------------------------------
+
+    private fun classifyHeartRateZone(bpm: Int?): ExerciseUiState.HeartRateZone = when {
+        bpm == null -> ExerciseUiState.HeartRateZone.REST
+        bpm < 100   -> ExerciseUiState.HeartRateZone.REST
+        bpm < 130   -> ExerciseUiState.HeartRateZone.FAT_BURN
+        bpm < 160   -> ExerciseUiState.HeartRateZone.CARDIO
+        else        -> ExerciseUiState.HeartRateZone.PEAK
+    }
+
+    private fun exerciseTypeName(type: ExerciseType): String = when (type) {
+        ExerciseType.RUNNING -> getString(R.string.exercise_type_running)
+        ExerciseType.WALKING -> getString(R.string.exercise_type_walking)
+        else                 -> getString(R.string.exercise_type_other)
     }
 
     override fun onDestroy() {
