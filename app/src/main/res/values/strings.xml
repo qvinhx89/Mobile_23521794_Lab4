@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Health Measure</string>
+    <string name="hello_world">Hello, %1$s!</string>
+
+    <!-- Health Measure Strings -->
+    <string name="app_title">Health Measure</string>
+    <string name="heart_rate_default">--</string>
+    <string name="heart_rate_unit">BPM</string>
+    <string name="calories_default">0.0</string>
+    <string name="calories_unit">kcal</string>
+    <string name="duration_default">00:00</string>
+    <string name="duration_unit">Active</string>
+    <string name="status_ready">Ready to start</string>
+    <string name="status_measuring">Tracking...</string>
+    <string name="status_permission_denied">Permission denied</string>
+    <string name="status_not_supported">Device not supported</string>
+    <string name="status_error">Error: %1$s</string>
+    <string name="status_session_ended">Session saved</string>
+    <string name="button_start">Start workout</string>
+    <string name="button_stop">End workout</string>
+    <string name="button_end">END</string>
+    <string name="button_pause">PAUSE</string>
+    <string name="button_resume">RESUME</string>
+    <string name="exercise_sample_title">Exercise Sample</string>
+    <string name="exercise_not_available">Exercise not available on this device</string>
+    <string name="ongoing_exercise_title">Health Measure</string>
+    <string name="ongoing_exercise_text">Ongoing Exercise</string>
+    <string name="status_health_services_unavailable">Health Services not available on this device</string>
+</resources>
